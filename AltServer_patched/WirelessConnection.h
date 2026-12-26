@@ -2,6 +2,8 @@
 
 #include "ClientConnection.h"
 
+#include <atomic>
+
 class WirelessConnection: public ClientConnection
 {
 public:
@@ -16,6 +18,6 @@ public:
 	int socket() const;
 
 private:
-	int _socket;
+	std::atomic<int> _socket;
 };
 
