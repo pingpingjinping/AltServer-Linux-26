@@ -89,6 +89,16 @@ pplx::task<void> ClientConnection::ProcessAppRequest()
 		{
 			task.get();
 		}
+		catch (ServerError& e)
+		{
+			if ((ServerErrorCode)e.code() != ServerErrorCode::LostConnection)
+			{
+				auto errorResponse = this->ErrorResponse(e);
+				this->SendResponse(errorResponse);
+			}
+
+			throw;
+		}
 		catch (std::exception& e)
 		{
 			auto errorResponse = this->ErrorResponse(e);
@@ -518,7 +528,12 @@ pplx::task<web::json::value> ClientConnection::ReceiveRequest()
 
 	auto task = this->ReceiveData(size)
 	.then([this](std::vector<unsigned char> data) {
-		int expectedBytes = *((int32_t*)data.data());
+		int32_t expectedBytes = 0;
+		std::memcpy(&expectedBytes, data.data(), sizeof(expectedBytes));
+		if (expectedBytes <= 0 || expectedBytes > 64 * 1024 * 1024)
+		{
+			throw ServerError(ServerErrorCode::InvalidRequest);
+		}
 		std::cout << "Receiving " << expectedBytes << " bytes..." << std::endl;
 
 		return this->ReceiveData(expectedBytes);

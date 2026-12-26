@@ -30,6 +30,8 @@
 #include "WirelessConnection.h"
 #include "DeviceManager.hpp"
 #include "Error.hpp"
+#include "ServerError.hpp"
+#include <errno.h>
 
 #include <memory>
 #include <thread>
@@ -97,6 +99,7 @@ void ConnectionManager::Start()
 void ConnectionManager::Disconnect(std::shared_ptr<ClientConnection> connection)
 {
 	connection->Disconnect();
+	std::lock_guard<std::mutex> lock(_connectionsLock);
 	_connections.erase(connection);
 }
 
@@ -138,7 +141,7 @@ void ConnectionManager::StartAdvertising(int socketPort)
 void ConnectionManager::Listen()
 {    
     int socket4 = socket(AF_INET, SOCK_STREAM, 0);
-    if (socket4 == 0)
+    if (socket4 < 0)
     {
         std::cout << "Failed to create socket." << std::endl;
         return;
@@ -154,12 +157,15 @@ void ConnectionManager::Listen()
     if (bind(socket4, (struct sockaddr *)&address4, sizeof(address4)) < 0)
     {
         std::cout << "Failed to bind socket." << std::endl;
+        closesocket(socket4);
         return;
     }
     
-    if (listen(socket4, 0) != 0)
+    if (listen(socket4, 16) != 0)
     {
         std::cout << "Failed to prepare listening socket." << std::endl;
+        closesocket(socket4);
+        return;
     }
     
     struct sockaddr_in sin;
@@ -174,7 +180,6 @@ void ConnectionManager::Listen()
     this->StartAdvertising(port4);
     
     fd_set input_set;
-    fd_set copy_set;
     
     while (true)
     {
@@ -183,43 +188,48 @@ void ConnectionManager::Listen()
         tv.tv_usec = 0; /* no microseconds. */
         
         /* Selection */
-        FD_ZERO(&input_set );   /* Empty the FD Set */
+        FD_ZERO(&input_set);   /* Empty the FD Set */
         FD_SET(socket4, &input_set);  /* Listen to the input descriptor */
         
-        FD_ZERO(&copy_set );   /* Empty the FD Set */
-        FD_SET(socket4, &copy_set);  /* Listen to the input descriptor */
-        
-        int ready_for_reading = select(socket4 + 1, &input_set, &copy_set, NULL, &tv);
+        int ready_for_reading = select(socket4 + 1, &input_set, NULL, NULL, &tv);
         
         /* Selection handling */
-        if (ready_for_reading > 0)
+        if (ready_for_reading > 0 && FD_ISSET(socket4, &input_set))
         {
-			
-            
-			struct sockaddr_in clientAddress;
+            struct sockaddr_in clientAddress;
             memset(&clientAddress, 0, sizeof(clientAddress));
 
-			int addrlen = sizeof(clientAddress);
+            socklen_t addrlen = sizeof(clientAddress);
             int other_socket = accept(socket4, (SOCKADDR*)&clientAddress, &addrlen);
+            if (other_socket < 0)
+            {
+                int err = WSAGetLastError();
+                if (err != EINTR && err != EAGAIN && err != EWOULDBLOCK)
+                {
+                    odslog("accept() failed with errno=" << err);
+                }
+                continue;
+            }
             
-			
-            char *ipaddress = inet_ntoa(((struct sockaddr_in)clientAddress).sin_addr);
-            int port2 = ntohs(((struct sockaddr_in)clientAddress).sin_port);
-			int error = WSAGetLastError();
-
-			odslog("Other Socket:" << other_socket << ". Port: " << port2 << ". Error: " << error);
+            int port2 = ntohs(clientAddress.sin_port);
+            odslog("Other Socket:" << other_socket << ". Port: " << port2);
             
-			std::shared_ptr<ClientConnection> clientConnection(new WirelessConnection(other_socket));
-			this->HandleRequest(clientConnection);
+            std::shared_ptr<ClientConnection> clientConnection(new WirelessConnection(other_socket));
+            this->HandleRequest(clientConnection);
         }
         else if (ready_for_reading == -1)
         {
-             /* Handle the error */
-            std::cout << "Uh-oh" << std::endl;
-        }
-        else
-        {
-           // Do nothing
+            int err = WSAGetLastError();
+            if (err == EINTR)
+            {
+                continue;
+            }
+            odslog("Listening socket select() failed with errno=" << err);
+            if (err == EBADF)
+            {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
 }
@@ -326,14 +336,23 @@ void ConnectionManager::HandleNotification(std::string notification, std::shared
 
 void ConnectionManager::HandleRequest(std::shared_ptr<ClientConnection> clientConnection)
 {
-	this->_connections.insert(clientConnection);
+	{
+		std::lock_guard<std::mutex> lock(_connectionsLock);
+		this->_connections.insert(clientConnection);
+	}
 
 	clientConnection->ProcessAppRequest().then([=](pplx::task<void> task) {
+		bool lostConnection = false;
 		try
 		{
 			task.get();
 
 			odslog("Finished handling request!");
+		}
+		catch (ServerError& e)
+		{
+			lostConnection = ((ServerErrorCode)e.code() == ServerErrorCode::LostConnection);
+			odslog("Failed to handle request:" << e.localizedDescription().c_str());
 		}
 		catch (Error& e)
 		{
@@ -344,8 +363,11 @@ void ConnectionManager::HandleRequest(std::shared_ptr<ClientConnection> clientCo
 			odslog("Failed to handle request:" << e.what());
 		}
 
-        // Add short delay to prevent us from dropping connection too quickly.
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+		if (!lostConnection)
+		{
+			// Add short delay to prevent us from dropping connection too quickly.
+			std::this_thread::sleep_for(std::chrono::seconds(1));
+		}
 		
 		this->Disconnect(clientConnection);
 	});
@@ -358,6 +380,7 @@ int ConnectionManager::mDNSResponderSocket() const
 
 std::set<std::shared_ptr<ClientConnection>> ConnectionManager::connections() const
 {
+    std::lock_guard<std::mutex> lock(_connectionsLock);
     return _connections;
 }
 

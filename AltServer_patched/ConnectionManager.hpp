@@ -38,6 +38,7 @@ private:
 	std::map<std::string, std::shared_ptr<NotificationConnection>> _notificationConnections;
 
 	std::mutex _notificationConnectionsLock;
+	mutable std::mutex _connectionsLock;
 
 	int mDNSResponderSocket() const;
 	std::set<std::shared_ptr<ClientConnection>> connections() const;
